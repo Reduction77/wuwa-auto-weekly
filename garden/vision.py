@@ -443,13 +443,12 @@ class VisionDriver:
 
     def run_garden(self):
         """Bounded current-character run, recording every decision for calibration."""
-        from .play import GardenPolicy, reward_candidates, garden_page, encounter_confirmation_ready
+        from .play import GardenPolicy, GardenProgress, reward_candidates, garden_page, encounter_confirmation_ready
         from copy import deepcopy
         policy = GardenPolicy()
         folder = self.evidence_dir / ('garden-run-' + str(time.time_ns()))
         folder.mkdir(parents=True)
-        deadline = time.monotonic()+1800
-        last_change = time.monotonic()
+        progress = GardenProgress(time.monotonic())
         last_action = None
         last_labels = None
         sequence = 0
@@ -462,13 +461,13 @@ class VisionDriver:
         last_action_at = 0
         started = False
         self.report('开始当前角色乐园流程；按停止可随时中断')
-        while time.monotonic() < deadline:
+        while True:
+            progress.check_time(time.monotonic())
             self.image()
             rows = self.texts()
             labels = tuple(sorted(text for text,score,_ in rows if score >= .94))
             if labels != last_labels:
                 last_labels = labels
-                last_change = time.monotonic()
                 sequence += 1
                 self.frame.save(folder/f'{sequence:04}.png')
                 (folder/f'{sequence:04}.json').write_text(json.dumps(rows,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -492,6 +491,7 @@ class VisionDriver:
                 if weekly_stable < 2:
                     self.control.wait(.7)
                     continue
+                progress.observe_score(weekly.current,time.monotonic())
                 if weekly.current >= 6000:
                     self.act('claim')
                     self.evidence()
@@ -533,7 +533,7 @@ class VisionDriver:
             unknown_since = None
             context = tuple(t for t in labels if t.startswith(('阶段','第','剩余')))
             point_key = tuple(round(v,2) for v in decision.point) if decision.point else None
-            signature = (decision.name,point_key,context)
+            signature = (decision.name,point_key,context,decision.weekly_score)
             if signature == last_action:
                 if time.monotonic()-last_action_at > 15:
                     raise RuntimeError(f'{decision.name} 后页面没有变化，已保存样本：{folder}')
@@ -547,6 +547,8 @@ class VisionDriver:
             if time.monotonic()-candidate_at < (2 if page == 'reward' else .7):
                 self.control.wait(.5)
                 continue
+            if decision.weekly_score is not None:
+                progress.observe_score(decision.weekly_score,time.monotonic(),after_result=policy.returning)
             self.report(decision.name)
             with (folder/'actions.jsonl').open('a',encoding='utf-8') as log:
                 log.write(json.dumps({'sample':sequence,'action':decision.name,'point':decision.point},ensure_ascii=False)+'\n')
@@ -562,7 +564,6 @@ class VisionDriver:
             last_action_at = time.monotonic()
             candidate_key = None
             self.control.wait(1.5)
-        raise RuntimeError(f'当前角色运行超过 30 分钟，样本保存在：{folder}')
 
     def return_to_login(self):
         from .return_login import menu_visible, return_confirmation

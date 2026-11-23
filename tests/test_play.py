@@ -1,4 +1,5 @@
 import unittest
+from garden.play import GardenProgress
 from garden.play import GardenPolicy, choose_reward, is_garden_board, garden_page, reward_candidates
 import json
 from pathlib import Path
@@ -9,6 +10,27 @@ def rows(*items):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_growing_week_survives_original_half_hour_deadline(self):
+        progress = GardenProgress(0)
+        for now, score in [(0,0),(480,1200),(960,2400),(1440,3600)]:
+            progress.observe_score(score,now,after_result=now>0)
+        progress.check_time(1801)
+        progress.observe_score(3600,3100)
+        with self.assertRaisesRegex(RuntimeError,'30 分钟'):
+            progress.check_time(3240)
+
+    def test_count_only_completed_games_without_gain(self):
+        progress = GardenProgress(0)
+        progress.observe_score(1200,0)
+        for _ in range(5):
+            progress.observe_score(1200,1)
+        progress.observe_score(1200,2,True)
+        progress.observe_score(2400,3,True)
+        progress.observe_score(2400,4,True)
+        progress.observe_score(2400,5,True)
+        with self.assertRaisesRegex(RuntimeError,'连续 3 局'):
+            progress.observe_score(2400,6,True)
+
     def test_real_capped_preparation_exits_on_resume_and_return(self):
         sample=json.loads((Path(__file__).parent/'fixtures/preparation_capped.json').read_text(encoding='utf-8'))
         for returning in (False,True):

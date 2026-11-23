@@ -7,6 +7,30 @@ from dataclasses import dataclass
 class Decision:
     name: str
     point: tuple | None = None
+    weekly_score: int | None = None
+
+
+class GardenProgress:
+    """Track verified weekly gains across all games played by one character."""
+
+    def __init__(self, now):
+        self.last_gain_at = now
+        self.best = None
+        self.stalled_games = 0
+
+    def observe_score(self, score, now, after_result=False):
+        if self.best is None or score > self.best:
+            self.best = score
+            self.last_gain_at = now
+            self.stalled_games = 0
+        elif after_result:
+            self.stalled_games += 1
+            if self.stalled_games >= 3:
+                raise RuntimeError(f'连续 3 局结算后周游历值未增长，最高已确认 {self.best}/6000')
+
+    def check_time(self, now):
+        if now - self.last_gain_at >= 1800:
+            raise RuntimeError('连续 30 分钟未确认周游历值增长')
 
 
 def is_garden_board(rows, width, height):
@@ -138,11 +162,11 @@ class GardenPolicy:
                 self.returning = False
                 self.blessed = False
             if self.blessed:
-                return Decision('开始游戏', start)
+                return Decision('开始游戏', start, counters[0] if len(counters)==1 else None)
             blessing = [p for text,p in words if text.startswith('祝福') and .3<p[0]<.6 and p[1]>.65]
             if len(blessing) == 1:
                 self.pending = 'blessing'
-                return Decision('打开祝福选择', blessing[0])
+                return Decision('打开祝福选择', blessing[0], counters[0] if len(counters)==1 else None)
         if self.pending == 'blessing' and confirm and any('祝福' in text for text,_ in words):
             self.pending = 'blessing_confirm'
             # First option in the reference's three-option blessing layout.
