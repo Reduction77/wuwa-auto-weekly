@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
 from .core import Control, Store, Runner, Halt
+from .cleanup_ui import CleanupPage
 from .widgets import RoundButton, Card, BLUE, BG, INK
 
 
@@ -57,7 +58,7 @@ class App(tk.Tk):
         self.pages = {}
         self.page_host = tk.Frame(self,bg=BG)
         self.page_host.pack(fill='both',expand=True,padx=28,pady=(0,14))
-        for key,title in [('run','账号队列'),('history','运行历史'),('help','使用说明')]:
+        for key,title in [('run','账号队列'),('history','运行历史'),('cleanup','临时文件'),('help','使用说明')]:
             button = RoundButton(navigation,title,lambda k=key:self.show_page(k),width=112)
             button.pack(side='left',padx=(0,8))
             self.nav[key] = button
@@ -73,6 +74,9 @@ class App(tk.Tk):
         self.cycle = tk.BooleanVar(value=False)
         self.all_check = ttk.Checkbutton(bar,text='全部已保存账号',variable=self.cycle)
         self.all_check.pack(side='left')
+        self.debug_screenshots = tk.BooleanVar(value=False)
+        self.debug_check = ttk.Checkbutton(bar,text='调试截图',variable=self.debug_screenshots)
+        self.debug_check.pack(side='left',padx=(8,0))
         self.stop_button = RoundButton(bar,'停止',self.stop,width=80)
         self.stop_button.pack(side='right')
         self.pause_button = RoundButton(bar,'暂停',self.pause,width=80)
@@ -97,13 +101,14 @@ class App(tk.Tk):
         RoundButton(history_bar,'刷新历史',self.refresh_history,width=110).pack(side='right')
         self.history = self.create_table(history,[('time','时间',175),('account','账号',155),
                                                   ('status','状态',100),('detail','详情',510)])
+        self.cleanup_page = CleanupPage(self,self.pages['cleanup'].body)
         help_page = self.pages['help'].body
         for title,body in [
             ('开始之前','打开鸣潮官服，停留在已保存账号的登录界面。保持游戏窗口非最小化。'),
             ('三个步骤','1. 读取账号，双击停用不需要的条目。\n2. 点击“开始执行”，依次完成周常并返回登录。\n3. 在运行历史中查看每个账号的结果。'),
             ('暂停与停止','暂停会在当前步骤的检查点生效；停止后保留游戏当前页面，不会自动退出游戏。'),
-            ('遇到问题','本项目仍在完善，部分后台登录点击可能未生效。失败时查看运行历史和本机诊断文件。\n重新执行前，请手动回到账号登录界面；权限错误请使用 start-admin.cmd 启动。'),
-            ('本机数据','账号列表、身份绑定、运行历史和诊断截图保存在 data 文件夹，不随源码上传。')]:
+            ('遇到问题','失败时请先查看运行历史，保留需要排查的截图和日志。\n重新执行前，请手动回到账号登录界面。权限错误请使用 start-admin.cmd 启动。'),
+            ('本机数据','本机数据保存在 data 文件夹。任务结束后可在“临时文件”页选择清理范围。')]:
             tk.Label(help_page,text=title,bg='white',fg=INK,font=('Microsoft YaHei UI',12,'bold')).pack(anchor='w',pady=(6,4))
             tk.Label(help_page,text=body,bg='white',fg='#647B95',justify='left',wraplength=860).pack(anchor='w',pady=(0,4))
         RoundButton(help_page,'打开数据目录',self.open_data,width=150).pack(anchor='w',pady=(8,0))
@@ -137,6 +142,8 @@ class App(tk.Tk):
         self.pages[key].pack(fill='both',expand=True)
         if key == 'history':
             self.refresh_history()
+        elif key == 'cleanup':
+            self.cleanup_page.scan()
 
     def restore_accounts(self):
         path = self.data/'accounts.json'
@@ -192,7 +199,7 @@ class App(tk.Tk):
         finally:
             self.driver.window.close()
 
-    def work(self, action):
+    def work(self, action, maintenance=False):
         if self.busy:
             return
         self.busy = True
@@ -200,27 +207,33 @@ class App(tk.Tk):
         self.read_button.configure(state='disabled')
         self.start_button.configure(state='disabled')
         self.all_check.configure(state='disabled')
-        self.pause_button.configure(state='normal',text='暂停')
-        self.stop_button.configure(state='normal')
+        self.debug_check.configure(state='disabled')
+        self.cleanup_page.set_busy(True)
+        if not maintenance:
+            self.cleanup_page.note.configure(text='任务运行期间无法清理。任务结束后将重新扫描。')
+        self.pause_button.configure(state='disabled' if maintenance else 'normal',text='暂停')
+        self.stop_button.configure(state='disabled' if maintenance else 'normal')
         def run():
             try:
                 action()
             except Halt:
                 self.events.put(('log','已停止'))
             except Exception as error:
-                self.events.put(('error',str(error)))
+                self.events.put(('cleanup_error' if maintenance else 'error',str(error)))
             finally:
-                self.events.put(('idle',None))
+                self.events.put(('idle',maintenance))
         threading.Thread(target=run,daemon=True).start()
 
     def start(self):
         accounts = [self.table.item(i,'values')[1] for i in self.table.get_children() if self.table.item(i,'values')[0]=='✓']
         cycle = self.cycle.get()
+        debug = self.debug_screenshots.get()
         if not accounts and not cycle:
             messagebox.showinfo('账号队列','请先读取账号并选择要执行的账号')
             return
         def task():
             driver = self.make_driver(validate=False)
+            driver.profile['debug_screenshots'] = debug
             try:
                 if not driver.profile.get('cn_login'):
                     raise RuntimeError('多账号批次仅支持官服配置')
@@ -272,9 +285,20 @@ class App(tk.Tk):
                     self.read_button.configure(state='normal')
                     self.start_button.configure(state='normal')
                     self.all_check.configure(state='normal')
+                    self.debug_check.configure(state='normal')
                     self.pause_button.configure(state='disabled',text='暂停')
                     self.stop_button.configure(state='disabled')
+                    self.cleanup_page.set_busy(False)
                     self.refresh_history()
+                    if not value and self.nav['cleanup'].primary:
+                        self.cleanup_page.scan()
+                elif kind == 'cleanup':
+                    detail = self.cleanup_page.scanned(*value)
+                    if value[2] is not None:
+                        self.events.put(('log',detail))
+                elif kind == 'cleanup_error':
+                    self.cleanup_page.note.configure(text=f'操作未完成，请重新扫描。{value}')
+                    self.events.put(('error',value))
                 elif kind == 'accounts':
                     (self.data/'accounts.json').write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
                     self.table.delete(*self.table.get_children())

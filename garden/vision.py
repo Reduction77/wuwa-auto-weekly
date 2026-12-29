@@ -4,7 +4,9 @@ import time
 from pathlib import Path
 import cv2
 import numpy as np
-from .core import Observation
+from .core import Halt, Observation
+from .evidence import GardenEvidence
+from .quick import BOARD_TEXT, CONFIRM, NEXT, board_rows, fast_page, reward_button
 from .cn_login import classify, RECOVERY, account_name, open_account_list
 from .identity import read_uid
 from .weekly import classify_guide
@@ -441,17 +443,58 @@ class VisionDriver:
         except Exception:
             pass
 
+    def _garden_view(self, poll_until):
+        """Poll for common pages first. Uncertain or unusual screens get full OCR."""
+        from .play import garden_page, next_day_lit, ready_board_turn
+        while True:
+            self.image()
+            page = fast_page(self.frame)
+            if page == 'reward' and reward_button(self.frame):
+                return page, [], {'get_skip':(.588,.8),'get_confirm_gray':CONFIRM}, 'template'
+            if page == 'board' and next_day_lit(self.frame,NEXT):
+                rows = board_rows(self.frame,self.texts(BOARD_TEXT))
+                if ready_board_turn(self.frame,rows,NEXT):
+                    return page, rows, {'next_day':NEXT}, 'board_roi'
+                break
+            if time.monotonic() >= poll_until:
+                break
+            self.control.wait(.16)
+        rows = self.texts()
+        page = garden_page(rows,*self.frame.size)
+        features = {}
+        for name in ('new_stage','next_day','confirm','get_skip','get_confirm_gray',
+                     'not_interested_confirm','shop_buy','shop_close','tip_close',
+                     'unpause','continue_game','back','restart'):
+            key = 'garden_'+name
+            if key in self.profile.get('templates',{}):
+                point = self.locate(key)
+                if point:
+                    features[name] = (point[0]/self.frame.width,point[1]/self.frame.height)
+        return page, rows, features, 'ocr'
+
     def run_garden(self):
-        """Bounded current-character run, recording every decision for calibration."""
-        from .play import GardenPolicy, GardenProgress, reward_candidates, garden_page, encounter_confirmation_ready
+        folder = self.evidence_dir / ('garden-run-' + str(time.time_ns()))
+        evidence = GardenEvidence(folder, self.profile.get('debug_screenshots',False))
+        try:
+            return self._run_garden(evidence)
+        except Halt:
+            raise
+        except Exception:
+            try:
+                evidence.save_failure()
+            except OSError:
+                self.report('无法保存最近画面，请检查数据目录和磁盘空间')
+            raise
+
+    def _run_garden(self, evidence):
+        from .play import (GardenPolicy, GardenProgress, reward_candidates,
+                           encounter_confirmation_ready, ready_board_turn, Decision, choose_reward)
         from copy import deepcopy
         policy = GardenPolicy()
-        folder = self.evidence_dir / ('garden-run-' + str(time.time_ns()))
-        folder.mkdir(parents=True)
+        folder = evidence.folder
         progress = GardenProgress(time.monotonic())
         last_action = None
-        last_labels = None
-        sequence = 0
+        poll_until = 0
         weekly_signature = None
         weekly_stable = 0
         entered_at = None
@@ -459,25 +502,31 @@ class VisionDriver:
         candidate_key = None
         candidate_at = 0
         last_action_at = 0
+        day_attempts = 0
+        reward_attempts = 0  # Per action, reset on the transition from selection to confirmation.
         started = False
         self.report('开始当前角色乐园流程；按停止可随时中断')
         while True:
             progress.check_time(time.monotonic())
-            self.image()
-            rows = self.texts()
+            page,rows,features,source = self._garden_view(poll_until)
+            poll_until = 0
             labels = tuple(sorted(text for text,score,_ in rows if score >= .94))
-            if labels != last_labels:
-                last_labels = labels
-                sequence += 1
-                self.frame.save(folder/f'{sequence:04}.png')
-                (folder/f'{sequence:04}.json').write_text(json.dumps(rows,ensure_ascii=False,indent=2),encoding='utf-8')
             weekly = classify_guide(rows,*self.frame.size)
-            page = garden_page(rows,*self.frame.size)
+            reward = page == 'reward' or (('跳过' in labels or 'get_skip' in features)
+                      and ('确认' in labels or 'get_confirm_gray' in features))
+            if reward:
+                confirm = next(((x/self.frame.width,y/self.frame.height) for t,s,(x,y) in rows
+                                if t.strip() == '确认' and s >= .94), features.get('get_confirm_gray',CONFIRM))
+                button = reward_button(self.frame,confirm)
+            else:
+                button = None
+            evidence.observe(self.frame,rows,page,source,button)
             if not started:
-                if weekly.page != 'weekly' and page == 'unknown':
+                if weekly.page != 'weekly' and page == 'unknown' and not reward:
                     raise RuntimeError('请从周度游历、乐园准备页、棋盘、商店、奖励选择或结算页继续')
                 started = True
             if weekly.page == 'weekly':
+                candidate_key = None
                 if entered_at is not None:
                     if time.monotonic()-entered_at > 15:
                         raise RuntimeError('点击乐园入口后未离开周度游历，停止重试')
@@ -493,6 +542,7 @@ class VisionDriver:
                     continue
                 progress.observe_score(weekly.current,time.monotonic())
                 if weekly.current >= 6000:
+                    evidence.action('领取周奖励',weekly.targets.get('claim'),score=weekly.current)
                     self.act('claim')
                     self.evidence()
                     self.return_to_login()
@@ -508,50 +558,84 @@ class VisionDriver:
             weekly_stable = 0
             if any('幻梦游园' in text for text in labels):
                 entered_at = None
-            features = {}
-            for name in ('new_stage','next_day','confirm','get_skip','get_confirm_gray',
-                         'not_interested_confirm','shop_buy','shop_close','tip_close',
-                         'unpause','continue_game','back','restart'):
-                key = 'garden_'+name
-                if key in self.profile.get('templates',{}):
-                    point = self.locate(key)
-                    if point:
-                        features[name] = (point[0]/self.frame.width,point[1]/self.frame.height)
             # Do not advance the policy until a stable decision is actually sent.
             pending_policy = deepcopy(policy)
-            decision = pending_policy.decide(rows,*self.frame.size,reward_candidates(self.frame),features,
-                                             encounter_confirmation_ready(self.frame,rows) if page == 'encounter' else False)
-            if decision.name == 'unknown':
+            if reward:
+                if button == 'inactive':
+                    decision = Decision('选择奖励（金色优先）',choose_reward(reward_candidates(self.frame)))
+                elif button == 'active':
+                    decision = Decision('确认选择',confirm)
+                else:
+                    decision = Decision('unknown')
+            else:
+                decision = pending_policy.decide(rows,*self.frame.size,features=features,
+                    confirmation_ready=page == 'encounter' and encounter_confirmation_ready(self.frame,rows))
+                # A partially visible reward page must never trigger generic confirmation.
+                if decision.name == '确认' and page == 'unknown' and (
+                        '跳过' in labels or (last_action and last_action[0] in ('选择奖励（金色优先）','确认选择')
+                                           and decision.point[0] > .69 and decision.point[1] > .72)):
+                    decision = Decision('unknown')
+            next_day = decision.name == '下一天'
+            turn = ready_board_turn(self.frame,rows,decision.point) if next_day and page == 'board' else None
+            if decision.name == 'unknown' or (next_day and turn is None):
                 candidate_key = None
                 if unknown_since is None:
                     unknown_since = time.monotonic()
-                self.report('等待局内页面或动画；识别样本已自动保存')
+                self.report('等待教学提示消失、棋盘和下一天按钮就绪' if next_day else
+                            '等待局内页面或动画')
                 if time.monotonic()-unknown_since > 25:
+                    if next_day:
+                        raise RuntimeError(f'未能确认棋盘和下一天按钮就绪，已保存样本：{folder}')
                     raise RuntimeError(f'局内页面未识别，已停止并保存样本：{folder}')
-                self.control.wait(1)
+                self.control.wait(.25)
                 continue
             unknown_since = None
-            context = tuple(t for t in labels if t.startswith(('阶段','第','剩余')))
-            point_key = tuple(round(v,2) for v in decision.point) if decision.point else None
-            signature = (decision.name,point_key,context,decision.weekly_score)
-            if signature == last_action:
-                if time.monotonic()-last_action_at > 15:
-                    raise RuntimeError(f'{decision.name} 后页面没有变化，已保存样本：{folder}')
-                self.control.wait(1)
-                continue
-            if signature != candidate_key:
-                candidate_key,candidate_at = signature,time.monotonic()
-                self.control.wait(.7)
-                continue
-            # Cards animate even while their skip/confirm buttons are visible.
-            if time.monotonic()-candidate_at < (2 if page == 'reward' else .7):
-                self.control.wait(.5)
+            if next_day:
+                # OCR jitter in the button position or countdown must not reset retries.
+                signature = (decision.name,turn)
+            elif reward:
+                signature = (decision.name,)
+            else:
+                context = tuple(t for t in labels if t.startswith(('阶段','第','剩余')))
+                point_key = tuple(round(v,2) for v in decision.point) if decision.point else None
+                signature = (decision.name,point_key,context,decision.weekly_score)
+            repeat = signature == last_action
+            selecting = reward and button == 'inactive'
+            if repeat:
+                elapsed = time.monotonic()-last_action_at
+                retry = ((next_day and day_attempts < 3 and elapsed >= 4) or
+                         (reward and reward_attempts < 2 and elapsed >= (2 if selecting else 4)))
+                if not retry:
+                    candidate_key = None
+                    if elapsed > 15:
+                        raise RuntimeError(f'{decision.name} 后页面没有变化，已保存样本：{folder}')
+                    self.control.wait(.25 if elapsed < 2 else .7)
+                    continue
+            # Require fresh, matching observations. Reward cards slide in before they settle.
+            stable_key = (signature,decision.point) if selecting else signature
+            if stable_key != candidate_key:
+                candidate_key,candidate_at = stable_key,time.monotonic()
+            if reward:
+                settle = 1.0 if selecting else .18
+            else:
+                settle = .25 if source == 'board_roi' else .7
+            remaining = settle-(time.monotonic()-candidate_at)
+            if remaining > .001:
+                self.control.wait(min(remaining,.25) if source != 'ocr' else remaining)
                 continue
             if decision.weekly_score is not None:
                 progress.observe_score(decision.weekly_score,time.monotonic(),after_result=policy.returning)
-            self.report(decision.name)
-            with (folder/'actions.jsonl').open('a',encoding='utf-8') as log:
-                log.write(json.dumps({'sample':sequence,'action':decision.name,'point':decision.point},ensure_ascii=False)+'\n')
+            details = {}
+            if next_day:
+                day_attempts = day_attempts+1 if repeat else 1
+                details.update(stage=turn[0],day=turn[1],attempt=day_attempts)
+            if reward:
+                reward_attempts = reward_attempts+1 if repeat else 1
+                details.update(attempt=reward_attempts,button=button)
+            self.report(f'第{turn[1]}天未推进，补点下一天（{day_attempts-1}/2）'
+                        if next_day and repeat else decision.name)
+            self.control.check()
+            evidence.action(decision.name,decision.point,**details)
             if decision.name == '退出乐园准备页':
                 self.window.key(0x1B)
                 self.control.wait(2)
@@ -563,7 +647,8 @@ class VisionDriver:
             last_action = signature
             last_action_at = time.monotonic()
             candidate_key = None
-            self.control.wait(1.5)
+            poll_until = last_action_at + 1.1
+            self.control.wait(.2)
 
     def return_to_login(self):
         from .return_login import menu_visible, return_confirmation

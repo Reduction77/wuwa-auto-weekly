@@ -206,35 +206,80 @@ class GardenPolicy:
 
 
 def reward_candidates(image):
-    """Read rarity from card headers, not gold text in item descriptions."""
+    """Match the two color bands on each card, ignoring its title and body."""
     import cv2
     import numpy as np
-    hsv = cv2.cvtColor(np.array(image.convert('RGB')), cv2.COLOR_RGB2HSV)
-    h,w = hsv.shape[:2]
+    w,h = image.size
     result = []
-    # Header geometry measured on the user's fully opened three-card screenshots.
+    # Local RGB references for the upper border and the lighter title bar.
+    patterns = [('gold', (237,171,95), (255,229,120)),
+                ('purple', (156,114,193), (235,194,255))]
     for center in (.27,.505,.74):
-        patch = hsv[int(.17*h):int(.21*h),int((center-.07)*w):int((center+.07)*w)]
-        for kind,low,high in [('gold',(16,65,100),(38,255,255)),
-                              ('purple',(125,45,90),(165,255,255))]:
-            mask = cv2.inRange(patch,np.array(low),np.array(high))
-            if np.count_nonzero(mask)/mask.size > .28:
+        strip = image.crop((int((center-.08)*w),int(.16*h),int((center+.08)*w),int(.21*h)))
+        rgb = np.asarray(strip.convert('RGB'),dtype=np.int16)
+        border = rgb[:len(rgb)//5]
+        bar = rgb[len(rgb)//2:]
+        for kind,top,title in patterns:
+            if ((np.abs(border-top).max(axis=2)<32).mean() > .4 and
+                    (np.abs(bar-title).max(axis=2)<32).mean() > .3):
                 result.append((kind,(center,.2)))
                 break
+        else:
+            # Keep the existing hue fallback for different display settings.
+            patch = cv2.cvtColor(rgb[len(rgb)//5:].astype('uint8'),cv2.COLOR_RGB2HSV)
+            for kind,low,high in [('gold',(16,65,100),(38,255,255)),
+                                  ('purple',(125,45,90),(165,255,255))]:
+                mask = cv2.inRange(patch,low,high)
+                if np.count_nonzero(mask)/mask.size > .28:
+                    result.append((kind,(center,.2)))
+                    break
     return result
+
+
+def _orange_button(image, point, half_width, half_height, min_brightness):
+    import cv2
+    import numpy as np
+    w,h = image.size
+    x,y = point
+    patch = image.crop((int((x-half_width)*w),int((y-half_height)*h),
+                        int((x+half_width)*w),int((y+half_height)*h)))
+    hsv = cv2.cvtColor(np.array(patch.convert('RGB')),cv2.COLOR_RGB2HSV)
+    mask = cv2.inRange(hsv,(10,75,min_brightness),(40,255,255))
+    return np.count_nonzero(mask)/mask.size > .3
+
+
+def next_day_lit(image, point):
+    x,y = point
+    return .82 < x < .97 and .8 < y < .96 and _orange_button(image,point,.045,.021,150)
+
+
+def ready_board_turn(image, rows, point):
+    """Return a stable (stage, day) only when the next-day button is usable."""
+    w,h = image.size
+    stages, days = set(), set()
+    for text,score,(px,py) in rows:
+        text = re.sub(r'\s+', '', text)
+        # The tutorial leaves the button readable beneath a dark overlay.
+        if '声骸数量超过' in text or '声骸将会随机出场' in text:
+            return None
+        if score < .94 or not (0 < px/w < .3 and 0 < py/h < .3):
+            continue
+        stage = re.fullmatch(r'阶段[:：](\d+)/\d+', text)
+        day = re.fullmatch(r'第(\d+)天', text)
+        if stage:
+            stages.add(int(stage[1]))
+        if day:
+            days.add(int(day[1]))
+    if len(stages) != 1 or len(days) != 1 or not next_day_lit(image,point):
+        return None
+    return stages.pop(), days.pop()
 
 
 def encounter_confirmation_ready(image, rows):
     """The encounter confirm becomes orange after selection; grey is disabled."""
-    import cv2
-    import numpy as np
     w,h = image.size
     points = [(x/w,y/h) for text,score,(x,y) in rows
               if text.strip() == '确认' and score>=.94 and .65<x/w<.85 and .58<y/h<.72]
     if len(points) != 1:
         return False
-    x,y = points[0]
-    patch = image.crop((int((x-.075)*w),int((y-.023)*h),int((x+.075)*w),int((y+.023)*h)))
-    hsv = cv2.cvtColor(np.array(patch.convert('RGB')),cv2.COLOR_RGB2HSV)
-    mask = cv2.inRange(hsv,np.array((10,75,130)),np.array((40,255,255)))
-    return np.count_nonzero(mask)/mask.size > .3
+    return _orange_button(image,points[0],.075,.023,130)
